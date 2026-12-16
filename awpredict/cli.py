@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
-import os
 from pathlib import Path
 from typing import List
 
@@ -87,68 +86,38 @@ def cmd_conforms(args) -> int:
     return 0 if not missing else 1
 
 
-def _parse_horizons(spec: str) -> tuple[int, ...]:
-    vals = []
-    for part in str(spec).split(","):
-        s = part.strip()
-        if s:
-            vals.append(int(s))
-    return tuple(vals) if vals else (1, 5, 10, 20)
-
-
 def cmd_viz(args) -> int:
     """Write a dream-visualizer HTML page.
 
     Exit 0 written, 1 the engine produced no rollout (nothing worth a page),
     2 could not run (torch/numpy missing, no data source) -- never 0 on nothing.
     """
-    if not args.demo and not args.input:
-        print("viz: pass --demo --engine <name> or --input <trajectory.json>")
-        return 2
-    if args.demo and not args.engine:
-        print("viz: --demo requires --engine {lewm,mlp,concept}")
+    if not args.demo:
+        print("viz: only --demo is wired on the command line; from Python call "
+              "awpredict.viz.dream_report(model, observations, actions) and "
+              "awpredict.viz.render_html(report) on your own trained engine")
         return 2
     try:
         from . import viz, viz_demo
     except ImportError as exc:
         print(f"viz: cannot import the visualizer: {exc}")
         return 2
-
-    if args.input:
-        try:
-            data = viz.load_trajectories(args.input)
-            horizons = _parse_horizons(args.horizons)
-            report = viz.trajectory_report(
-                data,
-                steps=args.steps,
-                horizons=horizons,
-                voe=bool(args.voe),
-            )
-        except (OSError, ValueError, json.JSONDecodeError, viz.VizUnavailableError) as exc:
-            print(f"viz: cannot load {args.input}: {exc}")
-            return 2
-        default_out = str(Path(args.input).with_suffix(".html"))
-    else:
-        steps = int(args.steps if args.steps is not None else 6)
-        try:
-            model, obs, acts, meta = viz_demo.DEMOS[args.engine](steps=steps)
-            report = viz.dream_report(model, obs, acts, steps=steps)
-        except viz.VizUnavailableError as exc:
-            print(f"viz: cannot run the {args.engine} demo: {exc}")
-            return 2
-        report["meta"] = meta
-        default_out = f"awpredict-dream-{args.engine}.html"
-
+    try:
+        model, obs, acts, meta = viz_demo.DEMOS[args.engine](steps=args.steps)
+        report = viz.dream_report(model, obs, acts, steps=args.steps)
+    except viz.VizUnavailableError as exc:
+        print(f"viz: cannot run the {args.engine} demo: {exc}")
+        return 2
+    report["meta"] = meta
     for name in ("one_step", "rollout"):
         b = report[name]
         print(f"  {name:<9} model {_num(b['model_mean'])}  copy-last "
               f"{_num(b['copy_last_mean'])}  "
               f"{'beats' if b['beats_copy_last'] else 'does NOT beat'} copy-last")
     if not report["ok"]:
-        label = args.engine or args.input
-        print(f"viz: {label} produced no rollout: {report['reason']}")
+        print(f"viz: {args.engine} produced no rollout: {report['reason']}")
         return 1
-    out = Path(args.out or default_out)
+    out = Path(args.out or f"awpredict-dream-{args.engine}.html")
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(viz.render_html(report), encoding="utf-8")
@@ -156,14 +125,9 @@ def cmd_viz(args) -> int:
         print(f"viz: cannot write {out}: {exc}")
         return 2
     if args.json:
-        payload = {"out": str(out), "ok": True,
-                   "one_step": report["one_step"], "rollout": report["rollout"],
-                   "pixel": report["pixel"]}
-        if report.get("horizons"):
-            payload["horizons"] = report["horizons"]
-        if report.get("voe_summary"):
-            payload["voe_summary"] = report["voe_summary"]
-        print(json.dumps(payload, indent=2))
+        print(json.dumps({"out": str(out), "ok": True,
+                          "one_step": report["one_step"], "rollout": report["rollout"],
+                          "pixel": report["pixel"]}, indent=2))
     print(f"wrote {out.resolve()}")
     return 0
 
@@ -186,18 +150,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_c.add_argument("--protocol", choices=sorted(_PROTOCOLS), default="WorldModel")
 
     p_v = sub.add_parser("viz", help="render what an engine imagines (HTML)")
-    p_v.add_argument("--engine", required=False, choices=["lewm", "mlp", "concept"])
+    p_v.add_argument("--engine", required=True, choices=["lewm", "mlp", "concept"])
     p_v.add_argument("--demo", action="store_true",
                      help="train briefly on a synthetic world, then dream along it")
-    p_v.add_argument("--input", "--trajectory", dest="input",
-                     help="saved trajectory JSON/JSONL or eval report path")
-    p_v.add_argument("--voe", action="store_true",
-                     help="include VoE surprise and online LR curve when present")
-    p_v.add_argument("--horizons", default="1,5,10,20",
-                     help="comma-separated rollout horizons for summary tables")
     p_v.add_argument("--out", help="HTML path (default awpredict-dream-<engine>.html)")
-    p_v.add_argument("--steps", type=int, default=None,
-                     help="imagined steps (default 6 for --demo, all for --input)")
+    p_v.add_argument("--steps", type=int, default=6, help="imagined steps (default 6)")
     return ap
 
 
@@ -208,14 +165,13 @@ def main(argv: "list[str] | None" = None) -> int:
         from ._doctor import report
         return report()
     # GENERATED repo-state intercept (gen_aw_doctor.py) -- do not edit
-    _sv = locals().get("argv")
-    _sv_args = _sv if _sv is not None else __import__("sys").argv[1:]
-    if "--repo-state" in _sv_args or os.environ.get("AW_REPO_STATE", "").strip().lower() not in ("", "0", "false", "no"):
-        try:
-            from awgit import state as _aw_state
-        except Exception:
-            _aw_state = None
-        if _aw_state is not None and _aw_state.cli_banner(_sv_args):
+    try:
+        from awgit import state as _aw_state
+    except Exception:
+        _aw_state = None
+    if _aw_state is not None:
+        _sv = locals().get("argv")
+        if _aw_state.cli_banner(_sv if _sv is not None else __import__("sys").argv[1:]):
             return 0
     args = build_parser().parse_args(argv)
     if not args.cmd:

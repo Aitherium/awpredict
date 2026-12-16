@@ -7,7 +7,7 @@ An agent that cannot anticipate its environment can only react. Every framework 
 ## Install
 
 ```
-pip install awpredict
+pip install git+https://github.com/Aitherium/awpredict.git
 ```
 
 ## In Claude Code
