@@ -13,8 +13,8 @@ build-backend = "setuptools.build_meta"
 # `awm` is the shape that already cost this repo a scare with AitherEvents.py
 # beside AitherEventSpine.py.
 name = "awpredict"
-version = "0.2.0"
-description = "A small, dependency-light world-model package: LeWM JEPA + MLP engines, environment adapters"
+version = "0.3.0"
+description = "World-model package: LeWM JEPA, H-JEPA, LV-JEPA, Object-Slot C-JEPA, causal hypothesis planner & adapters"
 license = {text = "MIT"}
 # Who owns the PyPI project, stated in the METADATA a wheel carries. publish-brick.yml
 # refuses to publish over a name whose live PyPI record names nobody of ours: `awpredict`
