@@ -249,11 +249,22 @@ class CodeWorldAdapter:
 
     domain = "code"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        initial_state: Optional[Dict[str, Any]] = None,
+        transitions: Optional[Any] = None,
+        probe_mode: bool = False,
+    ) -> None:
         self._last_env_state: Optional[Dict[str, Any]] = None
         self._last_obs: Optional[List[float]] = None
+        self._initial_state: Optional[Dict[str, Any]] = initial_state
+        self._transitions: Optional[Any] = transitions
+        self._probe_mode: bool = bool(probe_mode)
+        self._focus_id: Optional[str] = None
+        if initial_state is not None:
+            self.observe(initial_state)
 
-    def observe(self, env_state: Dict[str, Any]) -> List[float]:
+    def observe(self, env_state: Optional[Dict[str, Any]] = None) -> List[float]:
         """Convert raw environment state into the observation vector.
 
         Args:
@@ -264,6 +275,10 @@ class CodeWorldAdapter:
         Returns:
             List[float] of length 768 (deterministic hash-based embedding)
         """
+        if env_state is None:
+            if self._last_obs is not None:
+                return self._last_obs
+            env_state = self._initial_state if isinstance(self._initial_state, dict) else {}
         if not isinstance(env_state, dict):
             env_state = {}
 
@@ -313,20 +328,65 @@ class CodeWorldAdapter:
     def step(self, action: Any) -> Tuple[Any, float, bool, Dict[str, Any]]:
         """Execute an action in code-world.
 
-        RAISES NotImplementedError with a LOUD message: stepping (editing,
-        running code, navigating the runtime) arrives with the ADK sandbox pack.
-        This adapter is observe/rank-only in slice 2.
-
-        Exploration safety is deferred: sandboxed code execution requires
-        careful isolation that is not part of this slice.
+        Raises ``NotImplementedError`` unless explicit ``transitions`` or
+        ``probe_mode=True`` were supplied at construction.
         """
-        raise NotImplementedError(
-            "🚨 CodeWorld.step() not implemented in slice 2 — "
-            "code-world stepping (execute, edit, navigate) arrives with the ADK sandbox pack. "
-            "This adapter is observe + rank only. "
-            "Use awpredict.surprise() for anomaly detection, "
-            "not for real code execution yet."
-        )
+        if self._transitions is None and not self._probe_mode:
+            raise NotImplementedError(
+                "🚨 CodeWorld.step() not implemented in slice 2 — "
+                "code-world stepping (execute, edit, navigate) arrives with the ADK sandbox pack. "
+                "This adapter is observe + rank only. "
+                "Use awpredict.surprise() for anomaly detection, "
+                "not for real code execution yet."
+            )
+
+        act_key = str(action)
+        if self._transitions is not None:
+            reward = 0.0
+            done = False
+            info: Dict[str, Any] = {"action": act_key, "mode": "transitions"}
+            if callable(self._transitions):
+                nxt_state, reward, done, extra = self._transitions(self._last_env_state or {}, action)
+                if isinstance(extra, dict):
+                    info.update(extra)
+            else:
+                entry = (
+                    self._transitions.get((self._focus_id, action))
+                    or self._transitions.get((self._focus_id, act_key))
+                    or self._transitions.get(action)
+                    or self._transitions.get(act_key)
+                )
+                if entry is None:
+                    nxt_state = dict(self._last_env_state or {})
+                elif isinstance(entry, dict) and "state" in entry:
+                    nxt_state = entry["state"]
+                    reward = float(entry.get("reward", 0.0))
+                    done = bool(entry.get("done", False))
+                    if isinstance(entry.get("info"), dict):
+                        info.update(entry["info"])
+                else:
+                    nxt_state = entry
+            self._focus_id = act_key
+            next_obs = self.observe(nxt_state)
+            return next_obs, float(reward), bool(done), info
+
+        base = self._initial_state if isinstance(self._initial_state, dict) else (self._last_env_state or {})
+        base_lms = [lm for lm in (base.get("landmarks") or []) if isinstance(lm, dict) and lm.get("id")]
+        base_chs = [ch for ch in (base.get("chunks") or []) if isinstance(ch, dict) and ch.get("id")]
+        focus_marker = {
+            "id": "",
+            "name": f"focus_{act_key}",
+            "purpose": act_key,
+            "rank": 10,
+            "files": [],
+        }
+        next_state = {
+            "landmarks": [*base_lms, focus_marker],
+            "chunks": list(base_chs),
+        }
+        self._focus_id = act_key
+        next_obs = self.observe(next_state)
+        return next_obs, 0.0, False, {"action": act_key, "mode": "probe", "focus_id": act_key}
 
 
 # ============================================================================

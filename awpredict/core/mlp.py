@@ -20,11 +20,16 @@ Loss:
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    import torch
+    import torch.nn as nn
 
 log = logging.getLogger("awpredict.core.mlp")
 
@@ -45,14 +50,40 @@ _LOSS_NEXT_STATE = 0.6
 _LOSS_REWARD = 0.3
 _LOSS_DONE = 0.1
 
-try:
-    import torch
-    import torch.nn as nn
-    _TORCH_AVAILABLE = True
-except ImportError:
-    _TORCH_AVAILABLE = False
-    torch = None
-    nn = None
+_TORCH_AVAILABLE = importlib.util.find_spec("torch") is not None
+_TORCH_LOADED = False
+
+
+def _ensure_torch() -> bool:
+    """Lazily import torch and torch.nn on first neural-path use."""
+    global _TORCH_AVAILABLE, _TORCH_LOADED
+    if not _TORCH_AVAILABLE:
+        return False
+    if _TORCH_LOADED:
+        return _TORCH_AVAILABLE
+    _TORCH_LOADED = True
+    try:
+        import torch as _torch
+        import torch.nn as _nn
+    except ImportError:
+        _TORCH_AVAILABLE = False
+        globals()["torch"] = None
+        globals()["nn"] = None
+        return False
+    globals()["torch"] = _torch
+    globals()["nn"] = _nn
+    return True
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("torch", "nn"):
+        _ensure_torch()
+        return globals().get(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals()) | {"torch", "nn"})
 
 
 @dataclass
@@ -88,7 +119,7 @@ class ActionEncoder:
     def _ensure_embedding(self) -> None:
         if self._embedding is not None:
             return
-        if not _TORCH_AVAILABLE or nn is None:
+        if not _TORCH_AVAILABLE or not _ensure_torch() or nn is None:
             return
         self._embedding = nn.Embedding(self._max_actions, self._dim)
         nn.init.normal_(self._embedding.weight, std=0.1)
@@ -108,7 +139,7 @@ class ActionEncoder:
         """Encode an action to a dim-dimensional tensor or list."""
         action_str = self._normalize_action(action)
 
-        if not _TORCH_AVAILABLE:
+        if not _TORCH_AVAILABLE or not _ensure_torch():
             return self._hash_encode(action_str)
 
         self._ensure_embedding()
@@ -125,6 +156,7 @@ class ActionEncoder:
 
     def _hash_encode_tensor(self, action_str: str) -> Any:
         """Deterministic hash-based encoding as a torch tensor."""
+        _ensure_torch()
         raw = self._hash_encode(action_str)
         return torch.tensor(raw, dtype=torch.float32)
 
@@ -168,7 +200,7 @@ class TransitionEncoder:
 
     def build(self) -> bool:
         """Initialize the PyTorch model. Returns True on success."""
-        if not _TORCH_AVAILABLE or nn is None:
+        if not _TORCH_AVAILABLE or not _ensure_torch() or nn is None:
             log.debug("PyTorch not available")
             return False
 
@@ -194,7 +226,7 @@ class TransitionEncoder:
         Returns:
             (next_state_emb[768], reward_scalar, done_logit)
         """
-        if not self.is_available or self._model is None:
+        if not self.is_available or self._model is None or not _ensure_torch():
             raise RuntimeError("TransitionEncoder not built")
 
         with torch.no_grad():
@@ -218,6 +250,8 @@ class TransitionEncoder:
         optimizer: Any,
     ) -> float:
         """Single training step. Returns combined loss value."""
+        if not _ensure_torch():
+            raise RuntimeError("PyTorch not available")
         x = torch.cat([state_embs, action_embs], dim=-1)
         out = self._model(x)
 
@@ -245,7 +279,7 @@ class TransitionEncoder:
 
     def save(self, path: Path) -> None:
         """Save model weights to disk."""
-        if self._model is None:
+        if self._model is None or not _ensure_torch():
             return
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -256,6 +290,8 @@ class TransitionEncoder:
     def load(self, path: Path) -> bool:
         """Load model weights from disk."""
         if not path.exists():
+            return False
+        if not _ensure_torch():
             return False
         if not self.is_available:
             if not self.build():
@@ -343,7 +379,12 @@ class MLPWorldModel:
         ``predict_latent()`` output. None until the neural path has trained, or
         when torch is missing — never a fabricated vector.
         """
-        if z is None or not self._neural_available or not self._encoder.is_available:
+        if (
+            z is None
+            or not self._neural_available
+            or not self._encoder.is_available
+            or not _ensure_torch()
+        ):
             return None
         try:
             if isinstance(z, torch.Tensor):
@@ -479,7 +520,11 @@ class MLPWorldModel:
         self, state_hash: int, action: Any
     ) -> Optional[Tuple[int, float, bool]]:
         """Use the neural encoder to predict a transition."""
-        if not self._neural_available or not self._encoder.is_available:
+        if (
+            not self._neural_available
+            or not self._encoder.is_available
+            or not _ensure_torch()
+        ):
             return None
 
         state_desc = (
@@ -534,7 +579,7 @@ class MLPWorldModel:
             if not self._encoder.build():
                 return False
 
-        if not _TORCH_AVAILABLE:
+        if not _TORCH_AVAILABLE or not _ensure_torch():
             return False
 
         if transitions is None or len(transitions) < 10:
