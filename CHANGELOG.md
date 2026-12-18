@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.0] - 2026-12-16
+
+### Added
+
+- **World Models v2 architectures**: Hierarchical JEPA (`awpredict.core.hierarchical_jepa`),
+  Latent-Variable Stochastic JEPA with CVaR / minimax risk aggregation
+  (`awpredict.core.stochastic_jepa`), Slot-JEPA object-centric dynamics
+  (`awpredict.core.slot_jepa`), Continuous JEPA (`awpredict.core.continuous_jepa`),
+  and Causal Active-VoI Hypothesis Planner (`awpredict.core.hypothesis_planner`).
+- **Evaluation & export**: open-loop rollout evaluation (`awpredict.eval_openloop`),
+  violation-of-expectation metrics (`awpredict.voe`), Platonic SVD alignment
+  (`awpredict.platonic_svd`), gauntlet bundle runner (`awpredict.gauntlet_bundle`),
+  and `"AWWM"` v2 cartridge export (`awpredict.export`).
+- **Adapters**: ARC bridge (`arc_bridge`), PushT (`pusht`), and WorldEngine (`worldengine`).
+
 ## [0.1.6] - 2026-11-22
 
 ### Added

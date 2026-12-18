@@ -29,22 +29,160 @@ returns None / [] -- it never raises into a caller.
 """
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
-from typing import Any, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
+
+if TYPE_CHECKING:
+    import torch
+    import torch.nn.functional as F
+
+    class _ProductCodebook:
+        pass
+
+    class _ConceptNet:
+        pass
 
 logger = logging.getLogger(__name__)
 
-try:
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
-    _TORCH_OK = True
-except Exception:  # pragma: no cover - torch is an optional dependency here
-    torch = None  # type: ignore[assignment]
-    nn = None  # type: ignore[assignment]
-    F = None  # type: ignore[assignment]
-    _TORCH_OK = False
+_TORCH_OK = importlib.util.find_spec("torch") is not None
+_TORCH_LOADED = False
+_TORCH_CLASSES_BUILT = False
+
+
+def _ensure_torch_ready() -> bool:
+    """Lazily import torch and define ConceptNet modules on first use."""
+    global _TORCH_OK, _TORCH_LOADED, _TORCH_CLASSES_BUILT
+    if not _TORCH_OK:
+        return False
+    if _TORCH_CLASSES_BUILT:
+        return True
+    if not _TORCH_LOADED:
+        _TORCH_LOADED = True
+        try:
+            import torch as _torch
+            import torch.nn as _nn
+            import torch.nn.functional as _nn_f
+        except Exception:
+            _TORCH_OK = False
+            globals()["torch"] = None
+            globals()["nn"] = None
+            globals()["F"] = None
+            return False
+        globals()["torch"] = _torch
+        globals()["nn"] = _nn
+        globals()["F"] = _nn_f
+
+    _nn = globals().get("nn")
+    _torch = globals().get("torch")
+    _nn_f = globals().get("F")
+    if _nn is None or _torch is None or _nn_f is None:
+        _TORCH_OK = False
+        return False
+
+    class _ProductCodebook(_nn.Module):
+        """S independent codebooks of N codes; codes pass through a SimVQ MLP."""
+
+        def __init__(self, dim: int, segments: int, codes: int):
+            super().__init__()
+            self.S, self.N, self.seg = segments, codes, dim // segments
+            self.raw = _nn.Parameter(_torch.randn(segments, codes, self.seg) * 0.5)
+            self.mlp = _nn.Sequential(_nn.Linear(self.seg, self.seg), _nn.ReLU(),
+                                      _nn.Linear(self.seg, self.seg))
+
+        def codes(self) -> "torch.Tensor":
+            return self.mlp(self.raw)                                   # [S, N, seg]
+
+        def quantize(self, c: "torch.Tensor"):
+            """c [..., D] -> (quantized [..., D], ids [..., S])."""
+            book = self.codes()
+            cs = c.reshape(*c.shape[:-1], self.S, self.seg)             # [..., S, seg]
+            d = ((cs.unsqueeze(-2) - book) ** 2).sum(-1)                # [..., S, N]
+            ids = d.argmin(-1)                                          # [..., S]
+            seg_idx = _torch.arange(self.S, device=c.device).expand_as(ids)
+            q = book[seg_idx, ids]                                      # [..., S, seg]
+            return q.reshape(c.shape), ids
+
+        def soft(self, logits: "torch.Tensor") -> "torch.Tensor":
+            """logits [..., S, N] -> weighted code sum [..., D] (differentiable)."""
+            w = logits.softmax(-1)
+            q = _torch.einsum("...sn,snd->...sd", w, self.codes())
+            return q.reshape(*q.shape[:-2], self.S * self.seg)
+
+    class _ConceptNet(_nn.Module):
+        def __init__(self, d_in: int, dim: int, segments: int, codes: int,
+                     levels: int, layers: int, heads: int, max_concepts: int):
+            super().__init__()
+            # LayerNorm without affine pins every concept to norm sqrt(dim): the
+            # next-latent MSE cannot win by shrinking the latent scale, and
+            # SIGReg then only has to rule out the remaining collapse (every
+            # concept the same direction). Without it: z std 0.02, sigreg stuck.
+            self.enc = _nn.Sequential(_nn.Linear(d_in, dim), _nn.GELU(), _nn.Linear(dim, dim),
+                                      _nn.LayerNorm(dim, elementwise_affine=False))
+            self.pos = _nn.Parameter(_torch.zeros(max_concepts, dim))
+            block = _nn.TransformerEncoderLayer(dim, heads, dim * 2, dropout=0.0,
+                                                batch_first=True, norm_first=True)
+            self.ctx = _nn.TransformerEncoder(block, layers, enable_nested_tensor=False)
+            self.books = _nn.ModuleList(_ProductCodebook(dim, segments, codes)
+                                        for _ in range(levels))
+            self.heads = _nn.ModuleList(_nn.Linear(dim, segments * codes) for _ in range(levels))
+            self.S, self.N = segments, codes
+
+        def concepts(self, x: "torch.Tensor", k: int) -> "torch.Tensor":
+            """x [B, T, d_in] -> concept latents [B, T//k, dim] (mean-pool then encode)."""
+            b, t, d = x.shape
+            m = t // k
+            pooled = x[:, : m * k].reshape(b, m, k, d).mean(2)
+            return self.enc(pooled)
+
+        def predict(self, c: "torch.Tensor") -> "torch.Tensor":
+            """c [B, M, dim] -> predicted NEXT concept at every position [B, M, dim]."""
+            m = c.shape[1]
+            mask = _torch.triu(_torch.full((m, m), float("-inf"), device=c.device), 1)
+            h = self.ctx(c + self.pos[:m], mask=mask)
+            # RESIDUAL: next = current + a soft code mix. Predicting the absolute
+            # next concept from codes regressed to the mean: on real text plan@1
+            # was 8% (chance 10%) while "pick the candidate nearest the last
+            # concept" scored 52%. As a delta it is 82% (n=120, 2026-10-19).
+            out = c
+            for head, book in zip(self.heads, self.books):
+                logits = head(h).reshape(*h.shape[:-1], self.S, self.N)
+                out = out + book.soft(logits)
+            return out
+
+        def residual_quantize(self, c: "torch.Tensor"):
+            """Coarse-to-fine residual VQ: returns (sum of levels, [ids per level], vq_loss)."""
+            resid, total, ids, loss = c, _torch.zeros_like(c), [], c.new_tensor(0.0)
+            for book in self.books:
+                q, i = book.quantize(resid.detach())
+                # codebook-only loss: ConceptLM confines L_VQ to the quantizer so
+                # the codes track the latents, never the reverse (a commitment
+                # term pulled the encoder onto a few codes and collapsed it).
+                loss = loss + _F.mse_loss(q, resid.detach())
+                total = total + q
+                ids.append(i)
+                resid = resid - q.detach()
+            return total, ids, loss
+
+    globals()["_ProductCodebook"] = _ProductCodebook
+    globals()["_ConceptNet"] = _ConceptNet
+    _TORCH_CLASSES_BUILT = True
+    return True
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("torch", "nn", "F", "_ProductCodebook", "_ConceptNet"):
+        _ensure_torch_ready()
+        if name in globals():
+            return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(
+        set(globals()) | {"torch", "nn", "F", "_ProductCodebook", "_ConceptNet"}
+    )
 
 
 def enabled() -> bool:
@@ -71,93 +209,6 @@ def _sigreg(z: "torch.Tensor", dirs: "torch.Tensor", t: "torch.Tensor") -> "torc
     return (re ** 2 + im ** 2).mean()
 
 
-if _TORCH_OK:
-
-    class _ProductCodebook(nn.Module):
-        """S independent codebooks of N codes; codes pass through a SimVQ MLP."""
-
-        def __init__(self, dim: int, segments: int, codes: int):
-            super().__init__()
-            self.S, self.N, self.seg = segments, codes, dim // segments
-            self.raw = nn.Parameter(torch.randn(segments, codes, self.seg) * 0.5)
-            self.mlp = nn.Sequential(nn.Linear(self.seg, self.seg), nn.ReLU(),
-                                     nn.Linear(self.seg, self.seg))
-
-        def codes(self) -> "torch.Tensor":
-            return self.mlp(self.raw)                                   # [S, N, seg]
-
-        def quantize(self, c: "torch.Tensor"):
-            """c [..., D] -> (quantized [..., D], ids [..., S])."""
-            book = self.codes()
-            cs = c.reshape(*c.shape[:-1], self.S, self.seg)             # [..., S, seg]
-            d = ((cs.unsqueeze(-2) - book) ** 2).sum(-1)                # [..., S, N]
-            ids = d.argmin(-1)                                          # [..., S]
-            seg_idx = torch.arange(self.S, device=c.device).expand_as(ids)
-            q = book[seg_idx, ids]                                      # [..., S, seg]
-            return q.reshape(c.shape), ids
-
-        def soft(self, logits: "torch.Tensor") -> "torch.Tensor":
-            """logits [..., S, N] -> weighted code sum [..., D] (differentiable)."""
-            w = logits.softmax(-1)
-            q = torch.einsum("...sn,snd->...sd", w, self.codes())
-            return q.reshape(*q.shape[:-2], self.S * self.seg)
-
-    class _ConceptNet(nn.Module):
-        def __init__(self, d_in: int, dim: int, segments: int, codes: int,
-                     levels: int, layers: int, heads: int, max_concepts: int):
-            super().__init__()
-            # LayerNorm without affine pins every concept to norm sqrt(dim): the
-            # next-latent MSE cannot win by shrinking the latent scale, and
-            # SIGReg then only has to rule out the remaining collapse (every
-            # concept the same direction). Without it: z std 0.02, sigreg stuck.
-            self.enc = nn.Sequential(nn.Linear(d_in, dim), nn.GELU(), nn.Linear(dim, dim),
-                                     nn.LayerNorm(dim, elementwise_affine=False))
-            self.pos = nn.Parameter(torch.zeros(max_concepts, dim))
-            block = nn.TransformerEncoderLayer(dim, heads, dim * 2, dropout=0.0,
-                                               batch_first=True, norm_first=True)
-            self.ctx = nn.TransformerEncoder(block, layers, enable_nested_tensor=False)
-            self.books = nn.ModuleList(_ProductCodebook(dim, segments, codes)
-                                       for _ in range(levels))
-            self.heads = nn.ModuleList(nn.Linear(dim, segments * codes) for _ in range(levels))
-            self.S, self.N = segments, codes
-
-        def concepts(self, x: "torch.Tensor", k: int) -> "torch.Tensor":
-            """x [B, T, d_in] -> concept latents [B, T//k, dim] (mean-pool then encode)."""
-            b, t, d = x.shape
-            m = t // k
-            pooled = x[:, : m * k].reshape(b, m, k, d).mean(2)
-            return self.enc(pooled)
-
-        def predict(self, c: "torch.Tensor") -> "torch.Tensor":
-            """c [B, M, dim] -> predicted NEXT concept at every position [B, M, dim]."""
-            m = c.shape[1]
-            mask = torch.triu(torch.full((m, m), float("-inf"), device=c.device), 1)
-            h = self.ctx(c + self.pos[:m], mask=mask)
-            # RESIDUAL: next = current + a soft code mix. Predicting the absolute
-            # next concept from codes regressed to the mean: on real text plan@1
-            # was 8% (chance 10%) while "pick the candidate nearest the last
-            # concept" scored 52%. As a delta it is 82% (n=120, 2026-10-19).
-            out = c
-            for head, book in zip(self.heads, self.books):
-                logits = head(h).reshape(*h.shape[:-1], self.S, self.N)
-                out = out + book.soft(logits)
-            return out
-
-        def residual_quantize(self, c: "torch.Tensor"):
-            """Coarse-to-fine residual VQ: returns (sum of levels, [ids per level], vq_loss)."""
-            resid, total, ids, loss = c, torch.zeros_like(c), [], c.new_tensor(0.0)
-            for book in self.books:
-                q, i = book.quantize(resid.detach())
-                # codebook-only loss: ConceptLM confines L_VQ to the quantizer so
-                # the codes track the latents, never the reverse (a commitment
-                # term pulled the encoder onto a few codes and collapsed it).
-                loss = loss + F.mse_loss(q, resid.detach())
-                total = total + q
-                ids.append(i)
-                resid = resid - q.detach()
-            return total, ids, loss
-
-
 class ConceptWorldModel:
     """Next-concept JEPA engine. See the module docstring for the recipe."""
 
@@ -171,7 +222,7 @@ class ConceptWorldModel:
         self._buf: List[Any] = []
         self._buf_cap = buffer_size
         self.steps = 0
-        if not _TORCH_OK:
+        if not _TORCH_OK or not _ensure_torch_ready():
             logger.warning("concept: torch unavailable; engine disabled (ok=False)")
             return
         if dim % segments:
@@ -351,7 +402,7 @@ class ConceptWorldModel:
 
 
 def _concat(a: Any, b: Any) -> Any:
-    if _TORCH_OK:
+    if _TORCH_OK and _ensure_torch_ready():
         return torch.cat([torch.as_tensor(a, dtype=torch.float32),
                           torch.as_tensor(b, dtype=torch.float32)], dim=-2)
     return list(a) + list(b)

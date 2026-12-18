@@ -53,32 +53,114 @@ convention); baseline behaviour is byte-identical when the flag is unset.
 """
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 import re
-from typing import Any, List, NamedTuple, Optional, Sequence
+from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional, Sequence
+
+if TYPE_CHECKING:
+    import numpy as np
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class _Encoder:
+        pass
+
+    class _CondFiLM:
+        pass
+
+    class _Predictor:
+        pass
+
+    class _Decoder:
+        pass
+
+    class _SpatialEncoder:
+        pass
+
+    class _SpatialResBlock:
+        pass
+
+    class _SpatialPredictor:
+        pass
+
+    class _GradScale:
+        pass
+
+    class _InverseDynamics:
+        pass
+
+    class _ValueHead:
+        pass
+
+    class _FsAdapter:
+        pass
+
+    class _SpatialDecoder:
+        pass
 
 logger = logging.getLogger(__name__)
 
 # -- optional heavy dependency guard (mirrors prism_micro's numpy guard) -------
-try:
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
-    _TORCH_OK = True
-except Exception:  # pragma: no cover - torch is an optional dependency here
-    torch = None  # type: ignore[assignment]
-    nn = None  # type: ignore[assignment]
-    F = None  # type: ignore[assignment]
-    _TORCH_OK = False
+_TORCH_OK = importlib.util.find_spec("torch") is not None
+_NUMPY_OK = importlib.util.find_spec("numpy") is not None
+_TORCH_LOADED = False
+_NUMPY_LOADED = False
+_TORCH_CLASSES_BUILT = False
 
-# numpy is a hard dependency of arcengine, but guard it too for parity/safety.
-try:
-    import numpy as np
-    _NUMPY_OK = True
-except Exception:  # pragma: no cover
-    np = None  # type: ignore[assignment]
-    _NUMPY_OK = False
+_TORCH_EXPORT_NAMES = (
+    "torch",
+    "nn",
+    "F",
+    "_Encoder",
+    "_CondFiLM",
+    "_Predictor",
+    "_Decoder",
+    "_SpatialEncoder",
+    "_SpatialResBlock",
+    "_SpatialPredictor",
+    "_GradScale",
+    "_InverseDynamics",
+    "_ValueHead",
+    "_FsAdapter",
+    "_SpatialDecoder",
+)
+
+
+def _ensure_numpy() -> bool:
+    """Lazily import numpy on first use."""
+    global _NUMPY_OK, _NUMPY_LOADED
+    if not _NUMPY_OK:
+        return False
+    if _NUMPY_LOADED:
+        return _NUMPY_OK
+    _NUMPY_LOADED = True
+    try:
+        import numpy as _np
+    except Exception:
+        _NUMPY_OK = False
+        globals()["np"] = None
+        return False
+    globals()["np"] = _np
+    return True
+
+
+def __getattr__(name: str) -> Any:
+    if name == "np":
+        _ensure_numpy()
+        if "np" in globals():
+            return globals()["np"]
+    elif name in _TORCH_EXPORT_NAMES:
+        _ensure_torch_ready()
+        if name in globals():
+            return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals()) | set(_TORCH_EXPORT_NAMES) | {"np"})
 
 _ACTION_ORDER = [f"ACTION{i}" for i in range(1, 8)]  # ACTION1..ACTION7
 
@@ -226,7 +308,7 @@ def _pick_device(requested: Optional[str] = None):
     (with a warning) when no CUDA device is actually available -- never raises.
     Returns None when torch is unavailable. Keeps CPU behaviour byte-identical
     to the old code path when no CUDA device exists."""
-    if not _TORCH_OK:
+    if not _TORCH_OK or not _ensure_torch_ready():
         return None
     choice = (requested if requested is not None
               else os.environ.get("ARC_WM_DEVICE", "auto"))
@@ -246,8 +328,34 @@ def _pick_device(requested: Optional[str] = None):
     return torch.device("cuda" if has_cuda else "cpu")
 
 
-# -- nn.Module definitions (only when torch is present) ------------------------
-if _TORCH_OK:
+# -- nn.Module definitions (only built lazily when torch is first used) --------
+def _ensure_torch_ready() -> bool:
+    """Lazily import torch/numpy and define nn.Module subclasses on first use."""
+    global _TORCH_OK, _TORCH_LOADED, _TORCH_CLASSES_BUILT
+    if not _TORCH_OK:
+        return False
+    _ensure_numpy()
+    if _TORCH_CLASSES_BUILT:
+        return True
+    if not _TORCH_LOADED:
+        _TORCH_LOADED = True
+        try:
+            import torch as _torch
+            import torch.nn as _nn
+            import torch.nn.functional as _nn_f
+        except Exception:
+            _TORCH_OK = False
+            globals()["torch"] = None
+            globals()["nn"] = None
+            globals()["F"] = None
+            return False
+        globals()["torch"] = _torch
+        globals()["nn"] = _nn
+        globals()["F"] = _nn_f
+
+    if globals().get("nn") is None or globals().get("torch") is None:
+        _TORCH_OK = False
+        return False
 
     class _Encoder(nn.Module):
         """grid (GxG ints in [0, C)) -> latent z (dim = latent).
@@ -625,6 +733,23 @@ if _TORCH_OK:
             m = z.view(B, self.dch, self.gh, self.gh)
             return self.net(m)                  # [B, C, G, G] logits
 
+    globals().update({
+        "_Encoder": _Encoder,
+        "_CondFiLM": _CondFiLM,
+        "_Predictor": _Predictor,
+        "_Decoder": _Decoder,
+        "_SpatialEncoder": _SpatialEncoder,
+        "_SpatialResBlock": _SpatialResBlock,
+        "_SpatialPredictor": _SpatialPredictor,
+        "_GradScale": _GradScale,
+        "_InverseDynamics": _InverseDynamics,
+        "_ValueHead": _ValueHead,
+        "_FsAdapter": _FsAdapter,
+        "_SpatialDecoder": _SpatialDecoder,
+    })
+    _TORCH_CLASSES_BUILT = True
+    return True
+
 
 class LeWorldModel:
     """LeWM/JEPA learned latent world model, ARC-adapted. See module docstring.
@@ -632,6 +757,8 @@ class LeWorldModel:
     Lifecycle: per-episode by default -- construct one per game. Every method
     is safe to call when torch is unavailable (self.ok == False): they degrade
     to no-ops / None / empty and never raise."""
+
+    ok: bool = False
 
     def __init__(
         self,
@@ -895,6 +1022,9 @@ class LeWorldModel:
         # signal for self-factualization: ||z - z_ema|| = how novel is here.
         self._z_ema = None
         self._z_ema_beta = _envf("ARC_WM_ZEMA_BETA", 0.99)
+
+        if self.ok and not _ensure_torch_ready():
+            self.ok = False
 
         if not self.ok:
             logger.warning("lewm: torch unavailable; LeWorldModel disabled (training deferred)")
@@ -2418,7 +2548,7 @@ class LeWorldModel:
         Degrades gracefully: if torch is unavailable, or the file is missing /
         corrupt, returns a disabled model (self.ok == False) rather than
         raising, so a bad checkpoint can never break the solver's hot path."""
-        if not _TORCH_OK:
+        if not _TORCH_OK or not _ensure_torch_ready():
             logger.warning("lewm.load: torch unavailable; returning disabled model")
             return cls()
         try:
