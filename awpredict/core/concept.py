@@ -159,7 +159,7 @@ def _ensure_torch_ready() -> bool:
                 # codebook-only loss: ConceptLM confines L_VQ to the quantizer so
                 # the codes track the latents, never the reverse (a commitment
                 # term pulled the encoder onto a few codes and collapsed it).
-                loss = loss + _F.mse_loss(q, resid.detach())
+                loss = loss + _nn_f.mse_loss(q, resid.detach())
                 total = total + q
                 ids.append(i)
                 resid = resid - q.detach()

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from awmodel.mesh_sync import MeshDreamSync
+import pytest
 from awpredict.dream_trainer import NeuralResidualAdapter, residual_to_prob
 from awpredict.fast_server import create_app, resolve_fast_bind
 from awpredict.federation import (
@@ -490,7 +490,8 @@ def test_peer_urls_and_mesh_sync_federate_with_peers_failsoft(tmp_path: Path) ->
         assert body_c["skipped_peers"][0]["peer_url"] == dead_url
 
         # 2. Test MeshDreamSync.federate_with_peers (pull -> merge -> push back, fail-soft on dead).
-        sync = MeshDreamSync(
+        mesh_sync_mod = pytest.importorskip("awmodel.mesh_sync")
+        sync = mesh_sync_mod.MeshDreamSync(
             obs_path=tmp_path / "obs.jsonl",
             adapter_path=tmp_path / "adapter.npz",
             ledger_path=tmp_path / "ledger.jsonl",

@@ -462,6 +462,7 @@ def test_code_world_backward_compat_and_probe_mode() -> None:
 
 @pytest.mark.skipif(not (_HAS_NUMPY and _AWDK_DIR.is_dir()), reason="numpy and awdk required")
 def test_arc_gateway_16color_roundtrip_and_bridge_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("yaml")
     monkeypatch.syspath_prepend(str(_AWDK_DIR))
     from adk.packs.arc_world.adapter import ArcGatewayAdapter
 

@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from awmodel.receipts import record as record_receipt
+import pytest
 from awpredict import fast_server
 from awpredict.fast_server import create_app
 from awpredict.observatory import render_observatory_html
@@ -119,6 +119,7 @@ def test_receipts_endpoint_failsoft_and_reads_ledger(tmp_path: Path, monkeypatch
     assert empty_body["receipts"] == []
     assert empty_body["ledger_path"] == str(ledger)
 
+    record_receipt = pytest.importorskip("awmodel.receipts").record
     stored = record_receipt(
         "deadbeef0123456789abcdef01234567",
         {
@@ -149,6 +150,7 @@ def test_receipts_endpoint_failsoft_and_reads_ledger(tmp_path: Path, monkeypatch
 
 
 def test_playground_verify_endpoint_end_to_end_and_cache(tmp_path: Path, monkeypatch: Any) -> None:
+    pytest.importorskip("awmodel")
     obs_file = tmp_path / "pg_obs.jsonl"
     ledger = tmp_path / "pg_receipts" / "ledger.jsonl"
     key_file = tmp_path / "pg_receipts" / "signing.key"

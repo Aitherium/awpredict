@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from awmodel.unified import UnifiedWorldModel
+import pytest
 from awpredict.fast_server import create_app, make_bucket_key
 from fastapi.testclient import TestClient
 
@@ -276,11 +276,12 @@ def test_unified_world_model_observe_roundtrip_and_offline_failsoft(tmp_path: Pa
             self.wfile.write(raw)
 
     with socketserver.TCPServer(("127.0.0.1", 0), _BridgeHandler) as srv:
+        unified_cls = pytest.importorskip("awmodel.unified").UnifiedWorldModel
         port = srv.server_address[1]
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
         try:
-            wm = UnifiedWorldModel(
+            wm = unified_cls(
                 fast_url=f"http://127.0.0.1:{port}",
                 journal_url="",
                 timeout_s=2.0,
@@ -328,7 +329,7 @@ def test_unified_world_model_observe_roundtrip_and_offline_failsoft(tmp_path: Pa
         finally:
             srv.shutdown()
 
-    offline_wm = UnifiedWorldModel(fast_url="http://127.0.0.1:1", journal_url="", timeout_s=0.05)
+    offline_wm = unified_cls(fast_url="http://127.0.0.1:1", journal_url="", timeout_s=0.05)
     offline_res = offline_wm.observe([0.1, 0.2], [0.3, 0.4], 0.0, prior_prob=0.5, surprise=0.5)
     assert offline_res["ok"] is False
     assert offline_res["offline"] is True

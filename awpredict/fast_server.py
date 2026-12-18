@@ -22,6 +22,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from pydantic import BaseModel
+
 import awpredict
 from awpredict.dream_trainer import NeuralResidualAdapter, resolve_adapter_path
 from awpredict.federation import (
@@ -31,9 +35,6 @@ from awpredict.federation import (
     resolve_node_id,
 )
 from awpredict.observatory import render_observatory_html
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel
 
 logger = logging.getLogger("awpredict.fast_server")
 

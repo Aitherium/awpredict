@@ -142,7 +142,7 @@ def fit_procrustes(x_src: Any, y_dst: Any) -> ProcrustesBridge:
         scale = 1.0
 
     return ProcrustesBridge(
-        M=M,
+        M=m_mat,
         src_mean=src_mean,
         dst_mean=dst_mean,
         scale=scale,

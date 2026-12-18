@@ -13,7 +13,7 @@ build-backend = "setuptools.build_meta"
 # `awm` is the shape that already cost this repo a scare with AitherEvents.py
 # beside AitherEventSpine.py.
 name = "awpredict"
-version = "0.3.0"
+version = "0.3.1"
 description = "World-model package: LeWM JEPA, H-JEPA, LV-JEPA, Object-Slot C-JEPA, causal hypothesis planner & adapters"
 license = {text = "MIT"}
 # Who owns the PyPI project, stated in the METADATA a wheel carries. publish-brick.yml
@@ -33,7 +33,13 @@ torch = ["torch>=2.0", "numpy>=1.24"]
 # numpy, not torch: the publish runner ran OUT OF DISK installing the CUDA torch
 # wheel for `.[dev]` (2026-10-04), fell back to the bare package, and three
 # numpy-only test modules failed to import. Torch tests importorskip; use .[torch].
-dev = ["numpy>=1.24", "pytest>=7.0"]
+dev = [
+    "numpy>=1.24",
+    "pytest>=7.0",
+    "fastapi>=0.104.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.0",
+]
 
 # Where the project lives, in the same shape every sibling ships. Homepage is what makes
 # the record name Aitherium for publish-brick.yml's ownership test, which reads PyPI's
