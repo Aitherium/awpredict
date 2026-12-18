@@ -12,21 +12,27 @@ import json
 import logging
 import math
 import os
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
 import awpredict
 from awpredict.dream_trainer import NeuralResidualAdapter, resolve_adapter_path
+from awpredict.observatory import render_observatory_html
 
 logger = logging.getLogger("awpredict.fast_server")
 
 DEFAULT_OBS_PATH = Path.home() / ".aither" / "wm_observations.jsonl"
+DEFAULT_RECEIPT_LEDGER = Path.home() / ".aither" / "receipts" / "ledger.jsonl"
 _QUANT_STEPS = 4.0  # 0.25-width quantization bins
 _QUANT_DIMS = 8
 
@@ -415,6 +421,35 @@ class OnlineCalibrator:
             self._sync_path_locked()
             return list(self._observations)
 
+    def recent_observations(self, limit: int = 50) -> tuple[Path, list[dict[str, Any]], int]:
+        """Read the most recent JSONL observation records from the active ``obs_path``."""
+        bounded = max(1, min(500, int(limit)))
+        with self._lock:
+            path = self._sync_path_locked()
+            if path.is_file():
+                records: list[dict[str, Any]] = []
+                try:
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    logger.debug("Skipping unreadable observation log %s: %s", path, exc)
+                    records = list(self._observations)
+                else:
+                    for raw_line in text.splitlines():
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(rec, dict):
+                            records.append(rec)
+            else:
+                records = list(self._observations)
+            total = len(records)
+            recent = list(reversed(records[-bounded:]))
+            return path, recent, total
+
 
 class RolloutRequest(BaseModel):
     """AWWM v2 ``POST /v1/worldmodel/rollout`` request body."""
@@ -455,6 +490,186 @@ class DreamRequest(BaseModel):
 
     epochs: int = 25
     min_surprise: float = 0.0
+
+
+class PlaygroundVerifyRequest(BaseModel):
+    """AWWM v2 ``POST /v1/worldmodel/playground/verify`` request body."""
+
+    goal: str
+    candidates: list[dict[str, Any]]
+    enable_fuzz: bool = False
+    use_cache: bool = True
+    cwd: str | None = None
+    timeout_s: float = 8.0
+
+
+def _resolve_receipt_ledger_path() -> Path:
+    env_path = (os.environ.get("AITHER_RECEIPT_LEDGER") or "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    return DEFAULT_RECEIPT_LEDGER
+
+
+def _read_signed_receipts(limit: int = 30) -> tuple[Path, list[dict[str, Any]]]:
+    """Read recent signed empirical receipts (fail-soft empty list if none exist yet)."""
+    bounded = max(1, min(500, int(limit)))
+    try:
+        from awmodel.receipts import (  # type: ignore[import-not-found]
+            get_ledger_path,
+            list_receipts,
+        )
+
+        ledger_path = get_ledger_path()
+        return ledger_path, list_receipts(limit=bounded, ledger_path=ledger_path)
+    except ImportError:
+        logger.debug("awmodel.receipts unavailable; reading receipt ledger JSONL directly")
+
+    ledger_path = _resolve_receipt_ledger_path()
+    if not ledger_path.is_file():
+        return ledger_path, []
+    entries: list[dict[str, Any]] = []
+    try:
+        text = ledger_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        logger.debug("Skipping unreadable receipt ledger %s: %s", ledger_path, exc)
+        return ledger_path, []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            entries.append(item)
+    return ledger_path, list(reversed(entries[-bounded:]))
+
+
+class _InProcessWorldModelBridge:
+    """In-process world-model adapter avoiding loopback HTTP deadlocks during verification."""
+
+    def __init__(self, rollout_fn: Any, calibrator: OnlineCalibrator) -> None:
+        self._rollout_fn = rollout_fn
+        self._calibrator = calibrator
+        self.fast_url = ""
+        self.timeout_s = 1.0
+
+    def imagine(
+        self,
+        state: Any,
+        actions: Any,
+        *,
+        horizon: int = 4,
+        num_modes: int = 4,
+        cvar_alpha: float = 0.25,
+    ) -> Any:
+        from awmodel.unified import ImagineResult  # type: ignore[import-not-found]
+
+        req = RolloutRequest(
+            state=list(state),
+            actions=list(actions),
+            horizon=int(horizon),
+            num_modes=int(num_modes),
+            risk_mode="cvar",
+            cvar_alpha=float(cvar_alpha),
+        )
+        res = self._rollout_fn(req)
+        return ImagineResult(
+            ok=bool(res.get("ok", True)),
+            plane="awwm_v2_fast",
+            best_idx=res.get("best_idx"),
+            scores=list(res.get("scores") or []),
+            cvar_scores=list(res.get("cvar_scores") or []),
+            latency_ms=float(res.get("latency_ms", 0.0)),
+            raw=res,
+        )
+
+    def observe(
+        self,
+        state: Any,
+        action: Any,
+        empirical_outcome: float,
+        *,
+        prior_prob: float = 0.5,
+        surprise: float = 0.0,
+        goal: str = "",
+        future_id: str = "",
+        microsec_verdict: str = "ALLOW",
+    ) -> dict[str, Any]:
+        return self._calibrator.observe(
+            state=[float(v) for v in state],
+            action=[float(v) for v in action],
+            empirical_outcome=float(empirical_outcome),
+            prior_prob=float(prior_prob),
+            surprise=float(surprise),
+            goal=str(goal),
+            future_id=str(future_id),
+            microsec_verdict=str(microsec_verdict),
+        )
+
+
+def _run_playground_verify_cli(
+    *,
+    goal: str,
+    candidates: list[dict[str, Any]],
+    cwd: str,
+    timeout_s: float,
+    enable_fuzz: bool,
+    use_cache: bool,
+) -> dict[str, Any]:
+    """Invoke ``awmodel verify --json`` CLI as a fallback when ``awmodel`` is not importable."""
+    awmodel_bin = shutil.which("awmodel")
+    if not awmodel_bin:
+        raise HTTPException(
+            status_code=503,
+            detail="awmodel FutureVerifier is not importable and `awmodel` CLI is not on PATH",
+        )
+    cmd = [
+        awmodel_bin,
+        "verify",
+        "--goal",
+        goal,
+        "--candidates-json",
+        json.dumps(candidates),
+        "--cwd",
+        cwd,
+        "--timeout",
+        str(timeout_s),
+        "--json",
+    ]
+    if enable_fuzz:
+        cmd.append("--fuzz")
+    if not use_cache:
+        cmd.append("--no-cache")
+    total_timeout = max(15.0, (timeout_s * max(1, len(candidates))) + 10.0)
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=total_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(status_code=504, detail=f"awmodel verify timed out: {exc}") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=502, detail=f"awmodel CLI launch failed: {exc}") from exc
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()[:300]
+        raise HTTPException(status_code=502, detail=f"awmodel verify failed: {err_msg}")
+    try:
+        parsed = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=502, detail=f"awmodel verify returned invalid JSON: {exc}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=502, detail="awmodel verify returned non-object JSON")
+    return parsed
 
 
 def _resolve_app_adapter_path(
@@ -872,6 +1087,104 @@ def create_app(
         snap = calibrator.snapshot()
         snap["neural_adapter"] = neural_adapter.summary(adapter_path=target_path)
         return snap
+
+    @application.get("/", response_class=HTMLResponse)
+    def observatory_root() -> HTMLResponse:
+        return HTMLResponse(content=render_observatory_html())
+
+    @application.get("/observatory", response_class=HTMLResponse)
+    def observatory_page() -> HTMLResponse:
+        return HTMLResponse(content=render_observatory_html())
+
+    @application.get("/v1/worldmodel/dream", response_model=None)
+    def wm_dream_get(request: Request) -> RedirectResponse | JSONResponse:
+        accept = (request.headers.get("accept") or "").lower()
+        if "text/html" in accept:
+            return RedirectResponse(url="/?tab=dream", status_code=307)
+        target_path = _sync_adapter_path()
+        snap = calibrator.snapshot()
+        return JSONResponse(
+            content={
+                "ok": True,
+                "message": (
+                    "Use POST /v1/worldmodel/dream to run neural dream consolidation, "
+                    "or open GET /?tab=dream in a browser for the Neural Dream Console."
+                ),
+                "post_endpoint": "/v1/worldmodel/dream",
+                "observatory_url": "/?tab=dream",
+                "example_payload": {"epochs": 25, "min_surprise": 0.0},
+                "observation_count": snap["observation_count"],
+                "neural_adapter": neural_adapter.summary(adapter_path=target_path),
+            }
+        )
+
+    @application.get("/v1/worldmodel/observations")
+    def wm_observations(limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
+        path, records, total = calibrator.recent_observations(limit=limit)
+        return {
+            "ok": True,
+            "obs_path": str(path),
+            "count": len(records),
+            "total": total,
+            "observations": records,
+        }
+
+    @application.get("/v1/worldmodel/receipts")
+    def wm_receipts(limit: int = Query(default=30, ge=1, le=500)) -> dict[str, Any]:
+        ledger_path, receipts = _read_signed_receipts(limit=limit)
+        return {
+            "ok": True,
+            "ledger_path": str(ledger_path),
+            "count": len(receipts),
+            "receipts": receipts,
+        }
+
+    @application.post("/v1/worldmodel/playground/verify")
+    def wm_playground_verify(req: PlaygroundVerifyRequest) -> dict[str, Any]:
+        goal = req.goal.strip()
+        if not goal:
+            raise HTTPException(status_code=400, detail="goal must be a non-empty string")
+        if not req.candidates or len(req.candidates) > 16:
+            raise HTTPException(
+                status_code=400, detail="candidates must contain between 1 and 16 entries"
+            )
+        if not math.isfinite(req.timeout_s) or not (0.5 <= req.timeout_s <= 30.0):
+            raise HTTPException(status_code=400, detail="timeout_s must be in [0.5, 30.0]")
+
+        explicit_cwd = (req.cwd or "").strip()
+        if explicit_cwd and not Path(explicit_cwd).is_dir():
+            raise HTTPException(status_code=400, detail=f"cwd does not exist: {explicit_cwd}")
+
+        def _execute_in_cwd(work_cwd: str) -> dict[str, Any]:
+            try:
+                from awmodel import FutureVerifier  # type: ignore[import-not-found]
+            except ImportError:
+                return _run_playground_verify_cli(
+                    goal=goal,
+                    candidates=req.candidates,
+                    cwd=work_cwd,
+                    timeout_s=float(req.timeout_s),
+                    enable_fuzz=bool(req.enable_fuzz),
+                    use_cache=bool(req.use_cache),
+                )
+
+            bridge = _InProcessWorldModelBridge(_run_rollout, calibrator)
+            verifier = FutureVerifier(
+                world_model=bridge,
+                cwd=work_cwd,
+                probe_timeout_s=float(req.timeout_s),
+                allow_shell_probes=True,
+                enable_neurons=True,
+                use_receipt_cache=bool(req.use_cache),
+                enable_fuzz=bool(req.enable_fuzz),
+            )
+            dossier = verifier.verify_futures_sync(goal, req.candidates)
+            return dossier.to_dict()
+
+        if explicit_cwd:
+            return _execute_in_cwd(explicit_cwd)
+        with tempfile.TemporaryDirectory(prefix="aither-playground-") as tmp_dir:
+            return _execute_in_cwd(tmp_dir)
 
     @application.post("/v1/worldmodel/reload")
     def wm_reload(body: dict[str, Any] | None = None) -> dict[str, Any]:
