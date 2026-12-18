@@ -8,6 +8,7 @@ residual adapter trained via prioritized dream replay consolidation.
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import math
@@ -19,22 +20,52 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel
+from typing import Any, Sequence
 
 import awpredict
 from awpredict.dream_trainer import NeuralResidualAdapter, resolve_adapter_path
+from awpredict.federation import (
+    export_adapter_payload,
+    fedavg_merge_adapter,
+    fetch_peer_weights_batch,
+    resolve_node_id,
+)
 from awpredict.observatory import render_observatory_html
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from pydantic import BaseModel
 
 logger = logging.getLogger("awpredict.fast_server")
 
 DEFAULT_OBS_PATH = Path.home() / ".aither" / "wm_observations.jsonl"
 DEFAULT_RECEIPT_LEDGER = Path.home() / ".aither" / "receipts" / "ledger.jsonl"
+DEFAULT_FAST_HOST = "127.0.0.1"
+DEFAULT_FAST_PORT = 8129
 _QUANT_STEPS = 4.0  # 0.25-width quantization bins
 _QUANT_DIMS = 8
+
+
+def resolve_fast_bind(
+    host: str | None = None,
+    port: int | None = None,
+) -> tuple[str, int]:
+    """Resolve AWWM v2 fast-plane bind host/port from explicit args or env.
+
+    Defaults ``AITHER_WM_FAST_HOST`` to ``127.0.0.1`` and allows overriding to
+    ``0.0.0.0`` for AitherMesh binding.
+    """
+    resolved_host = (
+        str(host).strip()
+        if host is not None and str(host).strip()
+        else (os.environ.get("AITHER_WM_FAST_HOST") or DEFAULT_FAST_HOST).strip()
+        or DEFAULT_FAST_HOST
+    )
+    if port is not None:
+        resolved_port = int(port)
+    else:
+        raw_port = (os.environ.get("AITHER_WM_FAST_PORT") or "").strip()
+        resolved_port = int(raw_port) if raw_port else DEFAULT_FAST_PORT
+    return resolved_host, resolved_port
 
 
 def _try_numpy() -> Any:
@@ -492,6 +523,15 @@ class DreamRequest(BaseModel):
     min_surprise: float = 0.0
 
 
+class FederateRequest(BaseModel):
+    """AWWM v2 ``POST /v1/worldmodel/federate`` FedAvg merge request body."""
+
+    peers: list[dict[str, Any]] | None = None
+    peer_urls: list[str] | None = None
+    local_weight: float = 0.5
+    timeout_s: float = 2.5
+
+
 class PlaygroundVerifyRequest(BaseModel):
     """AWWM v2 ``POST /v1/worldmodel/playground/verify`` request body."""
 
@@ -795,11 +835,14 @@ def _rollout_pure_python(
 def create_app(
     obs_path: str | Path | None = None,
     adapter_path: str | Path | None = None,
+    node_id: str | None = None,
 ) -> FastAPI:
     """Create a configured AWWM v2 Fast-Plane FastAPI application."""
     application = FastAPI(title="AWWM v2 Fast Plane", version="0.3.0")
     explicit_obs = Path(obs_path).expanduser() if obs_path is not None else None
     explicit_adapter = Path(adapter_path).expanduser() if adapter_path is not None else None
+    resolved_node_id = resolve_node_id(node_id or "")
+    bind_host, bind_port = resolve_fast_bind()
     calibrator = OnlineCalibrator(obs_path=explicit_obs)
     neural_adapter = NeuralResidualAdapter()
     adapter_lock = threading.Lock()
@@ -824,6 +867,9 @@ def create_app(
         "latent_dim": 192,
         "action_dim": 25,
         "started_at": time.time(),
+        "node_id": resolved_node_id,
+        "bind_host": bind_host,
+        "bind_port": bind_port,
     }
     np_mod = _try_numpy()
 
@@ -1186,6 +1232,54 @@ def create_app(
         with tempfile.TemporaryDirectory(prefix="aither-playground-") as tmp_dir:
             return _execute_in_cwd(tmp_dir)
 
+    @application.get("/v1/worldmodel/weights")
+    def wm_weights() -> dict[str, Any]:
+        _sync_adapter_path()
+        return export_adapter_payload(neural_adapter, node_id=state["node_id"])
+
+    @application.post("/v1/worldmodel/federate")
+    def wm_federate(req: FederateRequest | None = None) -> dict[str, Any]:
+        payload = req if req is not None else FederateRequest()
+        if not math.isfinite(payload.local_weight) or not (0.0 <= payload.local_weight <= 1.0):
+            raise HTTPException(status_code=400, detail="local_weight must be in [0.0, 1.0]")
+        if not math.isfinite(payload.timeout_s) or not (0.1 <= payload.timeout_s <= 30.0):
+            raise HTTPException(status_code=400, detail="timeout_s must be in [0.1, 30.0]")
+
+        peer_payloads: list[dict[str, Any]] = list(payload.peers or [])
+        fetch_skipped: list[dict[str, Any]] = []
+        if payload.peer_urls:
+            fetched, skipped = fetch_peer_weights_batch(
+                payload.peer_urls,
+                timeout_s=float(payload.timeout_s),
+            )
+            peer_payloads.extend(fetched)
+            fetch_skipped.extend(skipped)
+
+        target_path = _sync_adapter_path()
+        report = fedavg_merge_adapter(
+            neural_adapter,
+            peer_payloads,
+            local_weight=float(payload.local_weight),
+        )
+        if fetch_skipped:
+            report["skipped_peers"] = [*fetch_skipped, *report["skipped_peers"]]
+            if not report["merged_peers"]:
+                report["ok"] = False
+                report.setdefault("error", "no reachable valid peer payloads to merge")
+
+        report["node_id"] = state["node_id"]
+        report["adapter_path"] = str(target_path)
+        report["persisted"] = False
+        if report["merged_peers"]:
+            try:
+                saved = neural_adapter.save(target_path)
+                report["adapter_path"] = str(saved)
+                report["persisted"] = True
+            except OSError as exc:
+                logger.warning("Failed to persist federated adapter to %s: %s", target_path, exc)
+                report["persisted"] = False
+        return report
+
     @application.post("/v1/worldmodel/reload")
     def wm_reload(body: dict[str, Any] | None = None) -> dict[str, Any]:
         if body and body.get("plan_path"):
@@ -1206,18 +1300,43 @@ def create_app(
 
     application.state.calibrator = calibrator
     application.state.neural_adapter = neural_adapter
+    application.state.node_id = resolved_node_id
+    application.state.bind_host = bind_host
+    application.state.bind_port = bind_port
     return application
 
 
 app = create_app()
 
 
-def main() -> None:
-    """Run the AWWM v2 Fast-Plane server on ``0.0.0.0:8129``."""
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m awpredict.fast_server",
+        description="Run the AWWM v2 Fast-Plane HTTP server.",
+    )
+    parser.add_argument(
+        "--host",
+        default=None,
+        help=(
+            "Bind host (defaults to AITHER_WM_FAST_HOST or 127.0.0.1; "
+            "set 0.0.0.0 for AitherMesh binding)"
+        ),
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Bind port (defaults to AITHER_WM_FAST_PORT or 8129)",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Run the AWWM v2 Fast-Plane server (default ``127.0.0.1:8129``)."""
     import uvicorn
 
-    host = os.environ.get("AITHER_WM_FAST_HOST", "0.0.0.0")
-    port = int(os.environ.get("AITHER_WM_FAST_PORT", "8129"))
+    args = _build_arg_parser().parse_args(argv)
+    host, port = resolve_fast_bind(host=args.host, port=args.port)
     uvicorn.run(app, host=host, port=port, log_level="warning")
 
 
