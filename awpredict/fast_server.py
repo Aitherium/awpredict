@@ -1,9 +1,9 @@
-"""AWWM v2 Fast-Plane HTTP Server with Online Residual Calibration.
+"""AWWM v2 Fast-Plane HTTP Server with Online Residual Calibration & Neural Dream Replay.
 
-Implements the ``/v1/worldmodel/{rollout,status,reload,observe,calibration}``
-contract backed by pure-Python / optional-NumPy multi-mode CVaR rollouts and an
-online residual calibrator that shifts subsequent rollout scores based on
-empirical verification outcomes.
+Implements the ``/v1/worldmodel/{rollout,status,reload,observe,calibration,dream}``
+contract backed by pure-Python / optional-NumPy multi-mode CVaR rollouts, an
+online bucketed residual calibrator, and a pure-NumPy 2-layer neural JEPA
+residual adapter trained via prioritized dream replay consolidation.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 import awpredict
+from awpredict.dream_trainer import NeuralResidualAdapter, resolve_adapter_path
 
 logger = logging.getLogger("awpredict.fast_server")
 
@@ -149,6 +150,7 @@ class OnlineCalibrator:
         self._active_path: Path = _resolve_obs_path(self._explicit_path)
         self._buckets: dict[str, _BucketStats] = {}
         self._action_buckets: dict[str, _BucketStats] = {}
+        self._observations: list[dict[str, Any]] = []
         self._observation_count: int = 0
         self._surprise_sum: float = 0.0
         self._global_ewma: float = 0.0
@@ -165,6 +167,7 @@ class OnlineCalibrator:
     def _reset_state_locked(self) -> None:
         self._buckets.clear()
         self._action_buckets.clear()
+        self._observations.clear()
         self._observation_count = 0
         self._surprise_sum = 0.0
         self._global_ewma = 0.0
@@ -238,6 +241,19 @@ class OnlineCalibrator:
         )
         self._observation_count += 1
         self._surprise_sum += surprise
+        self._observations.append(
+            {
+                "timestamp": ts,
+                "state": list(state),
+                "action": list(action),
+                "empirical_outcome": empirical_outcome,
+                "prior_prob": prior_prob,
+                "surprise": surprise,
+                "goal": goal,
+                "future_id": future_id,
+                "microsec_verdict": verdict_up,
+            }
+        )
         return bkey, bstat.adjustment
 
     def _load_locked(self, path: Path) -> None:
@@ -393,6 +409,12 @@ class OnlineCalibrator:
             self._sync_path_locked()
             return self._snapshot_locked()
 
+    def observations(self) -> list[dict[str, Any]]:
+        """Return a shallow copy of all persisted/in-memory empirical observations."""
+        with self._lock:
+            self._sync_path_locked()
+            return list(self._observations)
+
 
 class RolloutRequest(BaseModel):
     """AWWM v2 ``POST /v1/worldmodel/rollout`` request body."""
@@ -426,6 +448,28 @@ class ObserveRequest(BaseModel):
     goal: str = ""
     future_id: str = ""
     microsec_verdict: str = "ALLOW"
+
+
+class DreamRequest(BaseModel):
+    """AWWM v2 ``POST /v1/worldmodel/dream`` prioritized replay request body."""
+
+    epochs: int = 25
+    min_surprise: float = 0.0
+
+
+def _resolve_app_adapter_path(
+    explicit_obs: Path | None,
+    explicit_adapter: Path | None,
+) -> Path:
+    """Resolve adapter checkpoint path while isolating explicit-obs test instances."""
+    if explicit_adapter is not None:
+        return explicit_adapter
+    env_path = (os.environ.get("AITHER_WM_ADAPTER_PATH") or "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    if explicit_obs is not None:
+        return explicit_obs.parent / "wm_neural_adapter.npz"
+    return resolve_adapter_path()
 
 
 def _linspace(start: float, stop: float, num: int) -> list[float]:
@@ -533,10 +577,31 @@ def _rollout_pure_python(
     return agg_out, mean_out, cvar_out, base_out, sigma_out, done_out
 
 
-def create_app(obs_path: str | Path | None = None) -> FastAPI:
+def create_app(
+    obs_path: str | Path | None = None,
+    adapter_path: str | Path | None = None,
+) -> FastAPI:
     """Create a configured AWWM v2 Fast-Plane FastAPI application."""
     application = FastAPI(title="AWWM v2 Fast Plane", version="0.3.0")
-    calibrator = OnlineCalibrator(obs_path=obs_path)
+    explicit_obs = Path(obs_path).expanduser() if obs_path is not None else None
+    explicit_adapter = Path(adapter_path).expanduser() if adapter_path is not None else None
+    calibrator = OnlineCalibrator(obs_path=explicit_obs)
+    neural_adapter = NeuralResidualAdapter()
+    adapter_lock = threading.Lock()
+    active_adapter_ref: dict[str, Path] = {
+        "path": _resolve_app_adapter_path(explicit_obs, explicit_adapter)
+    }
+    neural_adapter.load(active_adapter_ref["path"])
+
+    def _sync_adapter_path() -> Path:
+        target = _resolve_app_adapter_path(explicit_obs, explicit_adapter)
+        with adapter_lock:
+            if target != active_adapter_ref["path"]:
+                active_adapter_ref["path"] = target
+                neural_adapter.reset()
+                neural_adapter.load(target)
+            return active_adapter_ref["path"]
+
     state: dict[str, Any] = {
         "plan_path": "awpredict://0.3.0/awwm-v2-cpu",
         "reload_count": 0,
@@ -587,6 +652,7 @@ def create_app(obs_path: str | Path | None = None) -> FastAPI:
             if req.action_seqs is not None and len(req.action_seqs) > 0
             else (req.actions if req.actions is not None and len(req.actions) > 0 else None)
         )
+        _sync_adapter_path()
         use_numpy_fast = np_mod is not None and raw_actions is None
         if raw_actions is not None:
             batch = len(raw_actions)
@@ -599,8 +665,15 @@ def create_app(obs_path: str | Path | None = None) -> FastAPI:
                         status_code=400, detail="actions must contain finite floats"
                     )
             act_energies: Any = [sum(v) / float(max(1, len(v))) for v in act_vecs]
-            cal_adjs: Any = [calibrator.adjustment(z_vec, v) for v in act_vecs]
-            cal_out = [round(float(x), 6) for x in cal_adjs]
+            bucket_adjs = [calibrator.adjustment(z_vec, v) for v in act_vecs]
+            cal_out = [round(float(x), 6) for x in bucket_adjs]
+            if neural_adapter.trained_steps > 0:
+                neural_adjs = neural_adapter.predict_batch(z_vec, act_vecs)
+                cal_adjs: Any = [b + n for b, n in zip(bucket_adjs, neural_adjs)]
+                neural_out = [round(float(x), 6) for x in neural_adjs]
+            else:
+                cal_adjs = bucket_adjs
+                neural_out = [0.0] * batch
         else:
             batch = int(req.batch if req.batch is not None else 8)
             if batch < 1 or batch > 4096:
@@ -618,6 +691,7 @@ def create_app(obs_path: str | Path | None = None) -> FastAPI:
                 act_energies = _linspace(0.05, 0.95, batch)
                 cal_adjs = [g_adj] * batch
             cal_out = [round(g_adj, 6)] * batch
+            neural_out = [0.0] * batch
 
         eff_h = int(req.horizon) * int(req.macro_stride)
         if req.gamma < 0.9999:
@@ -677,6 +751,7 @@ def create_app(obs_path: str | Path | None = None) -> FastAPI:
             "uncertainty_sigma": sigma_out,
             "done_prob": done_out,
             "calibration_applied": cal_out,
+            "neural_applied": neural_out,
             "latency_ms": latency_ms,
             "awzeal": {
                 "arch": "jepa-v2",
@@ -765,9 +840,38 @@ def create_app(obs_path: str | Path | None = None) -> FastAPI:
             microsec_verdict=req.microsec_verdict,
         )
 
+    @application.post("/v1/worldmodel/dream")
+    def wm_dream(req: DreamRequest | None = None) -> dict[str, Any]:
+        payload = req if req is not None else DreamRequest()
+        if payload.epochs < 1 or payload.epochs > 500:
+            raise HTTPException(status_code=400, detail="epochs must be in [1, 500]")
+        if not math.isfinite(payload.min_surprise) or payload.min_surprise < 0.0:
+            raise HTTPException(status_code=400, detail="min_surprise must be a finite number >= 0")
+
+        target_path = _sync_adapter_path()
+        obs = calibrator.observations()
+        report = neural_adapter.consolidate_dream(
+            obs,
+            epochs=int(payload.epochs),
+            min_surprise=float(payload.min_surprise),
+        )
+        report.adapter_path = str(target_path)
+        if report.samples_used > 0:
+            try:
+                saved = neural_adapter.save(target_path)
+                report.adapter_path = str(saved)
+                report.persisted = True
+            except OSError as exc:
+                logger.warning("Failed to persist neural adapter to %s: %s", target_path, exc)
+                report.persisted = False
+        return report.to_dict()
+
     @application.get("/v1/worldmodel/calibration")
     def wm_calibration() -> dict[str, Any]:
-        return calibrator.snapshot()
+        target_path = _sync_adapter_path()
+        snap = calibrator.snapshot()
+        snap["neural_adapter"] = neural_adapter.summary(adapter_path=target_path)
+        return snap
 
     @application.post("/v1/worldmodel/reload")
     def wm_reload(body: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -775,6 +879,10 @@ def create_app(obs_path: str | Path | None = None) -> FastAPI:
             state["plan_path"] = str(body["plan_path"])
         if body and body.get("reload_observations"):
             calibrator.reload()
+        if body and (body.get("reload_observations") or body.get("reload_adapter")):
+            target_path = _sync_adapter_path()
+            neural_adapter.reset()
+            neural_adapter.load(target_path)
         state["reload_count"] += 1
         return {
             "ok": True,
@@ -784,6 +892,7 @@ def create_app(obs_path: str | Path | None = None) -> FastAPI:
         }
 
     application.state.calibrator = calibrator
+    application.state.neural_adapter = neural_adapter
     return application
 
 
