@@ -15,7 +15,7 @@ build-backend = "setuptools.build_meta"
 name = "awpredict"
 version = "0.3.1"
 description = "World-model package: LeWM JEPA, H-JEPA, LV-JEPA, Object-Slot C-JEPA, causal hypothesis planner & adapters"
-license = {text = "MIT"}
+license = {text = "LicenseRef-MITNC-1.0"}
 # Who owns the PyPI project, stated in the METADATA a wheel carries. publish-brick.yml
 # refuses to publish over a name whose live PyPI record names nobody of ours: `awpredict`
 # 0.1.0-0.1.5 were uploaded before this field existed, so the lane read an empty owner
