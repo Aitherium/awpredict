@@ -103,7 +103,7 @@ the same file the ARC-AGI-3 solving agent runs, value head included — see
 
 ## License
 
-MIT (see `LICENSE`). See `awpredict/training/PROVENANCE.md` for the one
+MIT + NO CLAUDE License (MITNC-1.0) (`LicenseRef-MITNC-1.0`, see `LICENSE`). See `awpredict/training/PROVENANCE.md` for the one
 file with an external concept-attribution.
 
 <!-- aither-ecosystem:start GENERATED from the ecosystem registry. Edits here are overwritten; change the registry instead. -->
