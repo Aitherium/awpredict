@@ -88,20 +88,22 @@ def _is_finite_number(val: Any) -> bool:
 
 
 def _flatten_floats(raw: Any) -> list[float]:
-    """Flatten nested numeric sequences into a 1D list of floats."""
+    """Flatten nested numeric sequences into a 1D list of finite floats."""
     if raw is None:
         return []
     if _is_finite_number(raw):
         return [float(raw)]
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        return [float(raw)]
+        return [0.0]
     if isinstance(raw, (list, tuple)):
         out: list[float] = []
         for item in raw:
             if isinstance(item, (list, tuple)):
                 out.extend(_flatten_floats(item))
-            elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            elif _is_finite_number(item):
                 out.append(float(item))
+            elif isinstance(item, (int, float)) and not isinstance(item, bool):
+                out.append(0.0)
             else:
                 out.append(float((sum(ord(ch) for ch in str(item)) % 17) / 17.0))
         return out

@@ -164,7 +164,18 @@ class JEPAHypothesisPlanner:
         self._total_transitions: int = 0
         self._voe_events: int = 0
         self._last_score_ms: float = 0.0
+        self._incremental_valid: bool = False
         self._normalize_priors()
+
+    @staticmethod
+    def _safe_prior(prior: Any) -> float:
+        try:
+            val = float(prior)
+        except (TypeError, ValueError):
+            return 1e-12
+        if not math.isfinite(val) or val <= 0.0:
+            return 1e-12
+        return max(1e-12, val)
 
     @property
     def hypotheses(self) -> List[CausalHypothesis]:
@@ -191,14 +202,16 @@ class JEPAHypothesisPlanner:
             if h.hypothesis_id not in existing:
                 self._hypotheses.append(h)
                 existing.add(h.hypothesis_id)
+        self._incremental_valid = False
         self.score_hypotheses()
 
     def _normalize_priors(self) -> None:
         if not self._hypotheses:
             return
-        total = sum(max(1e-12, float(h.prior)) for h in self._hypotheses)
-        for h in self._hypotheses:
-            h.posterior = max(1e-12, float(h.prior)) / total
+        priors = [self._safe_prior(h.prior) for h in self._hypotheses]
+        total = sum(priors) or 1.0
+        for h, p in zip(self._hypotheses, priors):
+            h.posterior = p / total
 
     def observe(
         self,
@@ -243,67 +256,33 @@ class JEPAHypothesisPlanner:
             # falsification window so previously-falsified hypotheses that explain
             # the NEW regime can immediately recover.
             self._buffer.clear()
+            self._incremental_valid = False
             self._voe_events += 1
             voe_triggered = True
         elif wm_voe and map_before is None:
             self._voe_events += 1
             voe_triggered = True
 
-        self._buffer.append(
-            ObservedTransition(
-                state=state,
-                action=action,
-                next_state=next_state,
-                reward=float(reward),
-                done=bool(done),
-                wm_surprise=wm_surprise,
-            )
+        evicted = len(self._buffer) >= self.window_size
+        tr = ObservedTransition(
+            state=state,
+            action=action,
+            next_state=next_state,
+            reward=float(reward),
+            done=bool(done),
+            wm_surprise=wm_surprise,
         )
+        self._buffer.append(tr)
         self._total_transitions += 1
-        summary = self.score_hypotheses()
+        if self._incremental_valid and not evicted:
+            summary = self._score_incremental(tr)
+        else:
+            summary = self.score_hypotheses()
         summary["voe_triggered"] = voe_triggered
         summary["wm_surprise"] = wm_surprise
         return summary
 
-    def score_hypotheses(self) -> Dict[str, Any]:
-        """Score & falsify all candidate hypotheses against the active buffer.
-
-        Runs in sub-millisecond time without touching the live environment.
-        """
-        t0 = time.perf_counter()
-        if not self._hypotheses:
-            self._last_score_ms = (time.perf_counter() - t0) * 1000.0
-            return {
-                "num_hypotheses": 0,
-                "num_surviving": 0,
-                "best_id": None,
-                "best_posterior": 0.0,
-                "score_ms": self._last_score_ms,
-            }
-
-        log_match = math.log(1.0 - self.noise_epsilon)
-        log_miss = math.log(self.noise_epsilon)
-        log_scores: List[float] = []
-
-        for h in self._hypotheses:
-            h.reset_stats()
-            ll = math.log(max(1e-12, float(h.prior)))
-            for tr in self._buffer:
-                try:
-                    pred = h.predict_fn(tr.state, tr.action)
-                    sim = self.match_fn(pred, tr.next_state)
-                except Exception:
-                    sim = 0.0
-                if sim >= self.match_threshold:
-                    h.matches += 1
-                    ll += log_match
-                else:
-                    h.contradictions += 1
-                    ll += log_miss
-            h.log_likelihood = ll
-            h.falsified = h.contradictions >= self.strict_falsify_after
-            log_scores.append(ll)
-
+    def _finish_scoring(self, log_scores: List[float], t0: float) -> Dict[str, Any]:
         # Log-sum-exp normalization for numerically stable posteriors
         max_ll = max(log_scores)
         weights = [math.exp(ll - max_ll) for ll in log_scores]
@@ -323,6 +302,90 @@ class JEPAHypothesisPlanner:
             "best_posterior": best.posterior if best is not None else 0.0,
             "score_ms": self._last_score_ms,
         }
+
+    def _score_incremental(self, tr: ObservedTransition) -> Dict[str, Any]:
+        """Update every hypothesis with one newly-appended transition (exact)."""
+        t0 = time.perf_counter()
+        if not self._hypotheses:
+            self._last_score_ms = (time.perf_counter() - t0) * 1000.0
+            return {
+                "num_hypotheses": 0,
+                "num_surviving": 0,
+                "best_id": None,
+                "best_posterior": 0.0,
+                "score_ms": self._last_score_ms,
+            }
+
+        log_match = math.log(1.0 - self.noise_epsilon)
+        log_miss = math.log(self.noise_epsilon)
+        log_scores: List[float] = []
+        match_fn = self.match_fn
+        thresh = self.match_threshold
+        strict_n = self.strict_falsify_after
+        st, act, nxt = tr.state, tr.action, tr.next_state
+
+        for h in self._hypotheses:
+            try:
+                pred = h.predict_fn(st, act)
+                sim = match_fn(pred, nxt)
+            except Exception:
+                sim = 0.0
+            if sim >= thresh:
+                h.matches += 1
+                h.log_likelihood += log_match
+            else:
+                h.contradictions += 1
+                h.log_likelihood += log_miss
+            h.falsified = h.contradictions >= strict_n
+            log_scores.append(h.log_likelihood)
+
+        return self._finish_scoring(log_scores, t0)
+
+    def score_hypotheses(self) -> Dict[str, Any]:
+        """Score & falsify all candidate hypotheses against the active buffer.
+
+        Runs in sub-millisecond time without touching the live environment.
+        """
+        t0 = time.perf_counter()
+        if not self._hypotheses:
+            self._incremental_valid = True
+            self._last_score_ms = (time.perf_counter() - t0) * 1000.0
+            return {
+                "num_hypotheses": 0,
+                "num_surviving": 0,
+                "best_id": None,
+                "best_posterior": 0.0,
+                "score_ms": self._last_score_ms,
+            }
+
+        log_match = math.log(1.0 - self.noise_epsilon)
+        log_miss = math.log(self.noise_epsilon)
+        log_scores: List[float] = []
+        match_fn = self.match_fn
+        thresh = self.match_threshold
+        strict_n = self.strict_falsify_after
+
+        for h in self._hypotheses:
+            h.reset_stats()
+            ll = math.log(self._safe_prior(h.prior))
+            for tr in self._buffer:
+                try:
+                    pred = h.predict_fn(tr.state, tr.action)
+                    sim = match_fn(pred, tr.next_state)
+                except Exception:
+                    sim = 0.0
+                if sim >= thresh:
+                    h.matches += 1
+                    ll += log_match
+                else:
+                    h.contradictions += 1
+                    ll += log_miss
+            h.log_likelihood = ll
+            h.falsified = h.contradictions >= strict_n
+            log_scores.append(ll)
+
+        self._incremental_valid = True
+        return self._finish_scoring(log_scores, t0)
 
     def best_hypothesis(self) -> Optional[CausalHypothesis]:
         """Return highest-posterior surviving hypothesis (or best overall fallback)."""
