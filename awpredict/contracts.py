@@ -398,8 +398,16 @@ class Fact:
 
     def problems(self) -> List[str]:
         out = scope_problems(self.memory_scope)
-        if not (0.0 <= float(self.confidence) <= 1.0):
+        if isinstance(self.confidence, bool):
             out.append(f"confidence must be in [0,1], got {self.confidence!r}")
+        else:
+            try:
+                conf = float(self.confidence)
+            except (TypeError, ValueError):
+                out.append(f"confidence must be in [0,1], got {self.confidence!r}")
+            else:
+                if not math.isfinite(conf) or not (0.0 <= conf <= 1.0):
+                    out.append(f"confidence must be in [0,1], got {self.confidence!r}")
         if not self.relation or not self.fact:
             out.append("relation and fact are both required")
         return out

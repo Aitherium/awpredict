@@ -36,12 +36,22 @@ def resolve_adapter_path(explicit: str | Path | None = None) -> Path:
     return DEFAULT_ADAPTER_PATH
 
 
-def _fold_vector(vec: Sequence[float], slot_dim: int) -> np.ndarray:
-    """Fold an arbitrary-length numeric sequence into a normalized fixed-width slot."""
-    out = np.zeros(slot_dim, dtype=np.float64)
-    if not vec or slot_dim <= 0:
+def _fold_list(vec: Sequence[float], slot_dim: int) -> list[float]:
+    """Fold an arbitrary-length numeric sequence into a normalized fixed-width list."""
+    out = [0.0] * slot_dim
+    n = len(vec)
+    if n == 0 or slot_dim <= 0:
         return out
-    counts = np.zeros(slot_dim, dtype=np.float64)
+    if n <= slot_dim:
+        for idx, raw in enumerate(vec):
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                val = 0.0
+            if math.isfinite(val):
+                out[idx] = math.tanh(val)
+        return out
+    counts = [0] * slot_dim
     for idx, raw in enumerate(vec):
         try:
             val = float(raw)
@@ -51,11 +61,17 @@ def _fold_vector(vec: Sequence[float], slot_dim: int) -> np.ndarray:
             val = 0.0
         bucket = idx % slot_dim
         out[bucket] += val
-        counts[bucket] += 1.0
-    nonzero = counts > 0.0
-    out[nonzero] /= counts[nonzero]
-    np.tanh(out, out=out)
+        counts[bucket] += 1
+    for i in range(slot_dim):
+        c = counts[i]
+        if c:
+            out[i] = math.tanh(out[i] / c)
     return out
+
+
+def _fold_vector(vec: Sequence[float], slot_dim: int) -> np.ndarray:
+    """Fold an arbitrary-length numeric sequence into a normalized fixed-width slot."""
+    return np.array(_fold_list(vec, slot_dim), dtype=np.float64)
 
 
 def encode_state_action(
@@ -66,10 +82,10 @@ def encode_state_action(
     """Encode arbitrary ``(state, action)`` vectors into a continuous ``in_dim``-d feature."""
     state_dim = in_dim // 2
     action_dim = in_dim - state_dim
-    feat = np.empty(in_dim, dtype=np.float64)
-    feat[:state_dim] = _fold_vector(state, state_dim)
-    feat[state_dim:] = _fold_vector(action, action_dim)
-    return feat
+    return np.array(
+        _fold_list(state, state_dim) + _fold_list(action, action_dim),
+        dtype=np.float64,
+    )
 
 
 def encode_state_actions_batch(
@@ -79,16 +95,13 @@ def encode_state_actions_batch(
 ) -> np.ndarray:
     """Encode one state paired with a batch of candidate actions into ``(B, in_dim)``."""
     batch = len(actions)
-    feats = np.zeros((batch, in_dim), dtype=np.float64)
     if batch == 0:
-        return feats
+        return np.zeros((0, in_dim), dtype=np.float64)
     state_dim = in_dim // 2
     action_dim = in_dim - state_dim
-    state_slot = _fold_vector(state, state_dim)
-    feats[:, :state_dim] = state_slot
-    for row, act in enumerate(actions):
-        feats[row, state_dim:] = _fold_vector(act, action_dim)
-    return feats
+    state_slot = _fold_list(state, state_dim)
+    rows = [state_slot + _fold_list(act, action_dim) for act in actions]
+    return np.array(rows, dtype=np.float64)
 
 
 def residual_to_prob(delta: np.ndarray | float) -> np.ndarray | float:

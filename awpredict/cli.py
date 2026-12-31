@@ -14,6 +14,7 @@ import argparse
 import importlib
 import json
 import os
+import sys
 from pathlib import Path
 from typing import List
 
@@ -81,14 +82,32 @@ def cmd_engines(args) -> int:
 
 def cmd_conforms(args) -> int:
     proto = _PROTOCOLS[args.protocol]
-    try:
-        mod = importlib.import_module(args.module)
-    except Exception as exc:
-        print(f"cannot import {args.module}: {type(exc).__name__}: {exc}")
+    module_name = args.module
+    attr_name = args.name
+    if getattr(args, "target", None):
+        mod, sep, cls_name = str(args.target).partition(":")
+        if not sep or not mod or not cls_name:
+            print(
+                f"conforms target must be 'package.module:ClassName', got {args.target!r}",
+                file=sys.stderr,
+            )
+            return 2
+        module_name = module_name or mod
+        attr_name = attr_name or cls_name
+    if not module_name or not attr_name:
+        print(
+            "conforms requires --module and --name (or positional module:ClassName)",
+            file=sys.stderr,
+        )
         return 2
-    obj = getattr(mod, args.name, None)
+    try:
+        mod = importlib.import_module(module_name)
+    except Exception as exc:
+        print(f"cannot import {module_name}: {type(exc).__name__}: {exc}")
+        return 2
+    obj = getattr(mod, attr_name, None)
     if obj is None:
-        print(f"{args.module} has no {args.name!r}")
+        print(f"{module_name} has no {attr_name!r}")
         return 2
 
     missing: List[str] = contracts.conforms(obj, proto)
@@ -96,8 +115,8 @@ def cmd_conforms(args) -> int:
         print(
             json.dumps(
                 {
-                    "module": args.module,
-                    "name": args.name,
+                    "module": module_name,
+                    "name": attr_name,
                     "protocol": args.protocol,
                     "missing": missing,
                     "conforms": not missing,
@@ -106,9 +125,9 @@ def cmd_conforms(args) -> int:
             )
         )
     elif missing:
-        print(f"{args.name} does NOT satisfy {args.protocol}; missing: {', '.join(missing)}")
+        print(f"{attr_name} does NOT satisfy {args.protocol}; missing: {', '.join(missing)}")
     else:
-        print(f"{args.name} satisfies {args.protocol}")
+        print(f"{attr_name} satisfies {args.protocol}")
     return 0 if not missing else 1
 
 
@@ -164,23 +183,25 @@ def cmd_viz(args) -> int:
         report["meta"] = meta
         default_out = f"awpredict-dream-{args.engine}.html"
 
+    log_stream = sys.stderr if args.json else sys.stdout
     for name in ("one_step", "rollout"):
         b = report[name]
         print(
             f"  {name:<9} model {_num(b['model_mean'])}  copy-last "
             f"{_num(b['copy_last_mean'])}  "
-            f"{'beats' if b['beats_copy_last'] else 'does NOT beat'} copy-last"
+            f"{'beats' if b['beats_copy_last'] else 'does NOT beat'} copy-last",
+            file=log_stream,
         )
     if not report["ok"]:
         label = args.engine or args.input
-        print(f"viz: {label} produced no rollout: {report['reason']}")
+        print(f"viz: {label} produced no rollout: {report['reason']}", file=log_stream)
         return 1
     out = Path(args.out or default_out)
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(viz.render_html(report), encoding="utf-8")
     except OSError as exc:
-        print(f"viz: cannot write {out}: {exc}")
+        print(f"viz: cannot write {out}: {exc}", file=log_stream)
         return 2
     if args.json:
         payload = {
@@ -195,7 +216,8 @@ def cmd_viz(args) -> int:
         if report.get("voe_summary"):
             payload["voe_summary"] = report["voe_summary"]
         print(json.dumps(payload, indent=2))
-    print(f"wrote {out.resolve()}")
+    else:
+        print(f"wrote {out.resolve()}")
     return 0
 
 
@@ -208,14 +230,18 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--json", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
 
-    sub.add_parser("engines", help="which world-model engines are usable here")
+    p_e = sub.add_parser("engines", help="which world-model engines are usable here")
+    p_e.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_c = sub.add_parser("conforms", help="does a class satisfy a protocol")
-    p_c.add_argument("--module", required=True, help="importable module path")
-    p_c.add_argument("--name", required=True, help="class or object in that module")
+    p_c.add_argument("target", nargs="?", default=None, help="optional module:ClassName spec")
+    p_c.add_argument("--module", default=None, help="importable module path")
+    p_c.add_argument("--name", default=None, help="class or object in that module")
     p_c.add_argument("--protocol", choices=sorted(_PROTOCOLS), default="WorldModel")
+    p_c.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_v = sub.add_parser("viz", help="render what an engine imagines (HTML)")
+    p_v.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p_v.add_argument("--engine", required=False, choices=["lewm", "mlp", "concept"])
     p_v.add_argument(
         "--demo",

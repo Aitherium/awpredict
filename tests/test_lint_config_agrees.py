@@ -22,6 +22,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -50,9 +51,12 @@ def _ruff(*args: str) -> tuple[int, str]:
     # here). The resulting UnicodeDecodeError is a ValueError, which no
     # OSError/SubprocessError guard catches — so the guard would crash instead of
     # reporting a verdict, on a machine where the lint is perfectly fine.
-    r = subprocess.run([*(RUFF or ["ruff"]), "check", *args, str(PKG)],
+    # Run from a neutral writable directory (not PKG.parent, which contains
+    # `awpredict/` and would skew first-party detection, and not PKG.parents[3],
+    # which resolves to `/` on shallow checkouts and fails creating `/.ruff_cache`).
+    r = subprocess.run([*(RUFF or ["ruff"]), "check", "--no-cache", *args, str(PKG)],
                        capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", cwd=PKG.parents[3])
+                       errors="replace", cwd=tempfile.gettempdir())
     return r.returncode, (r.stdout + r.stderr)
 
 
